@@ -16,6 +16,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS matches (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     first_hammer  TEXT NOT NULL CHECK (first_hammer IN ('red', 'yellow')),
+    time_limit_seconds INTEGER,
     created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
@@ -44,10 +45,30 @@ CREATE TABLE IF NOT EXISTS comparisons (
     CHECK (closer_id <> farther_id)
 );
 
+CREATE TABLE IF NOT EXISTS end_clocks (
+    end_id     INTEGER PRIMARY KEY REFERENCES ends(id) ON DELETE CASCADE,
+    started_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS throw_confirmations (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    end_id       INTEGER NOT NULL REFERENCES ends(id) ON DELETE CASCADE,
+    throw_no     INTEGER NOT NULL CHECK (throw_no BETWEEN 1 AND 16),
+    team         TEXT NOT NULL CHECK (team IN ('red', 'yellow')),
+    confirmed_at REAL NOT NULL,
+    UNIQUE (end_id, throw_no)
+);
+
 CREATE INDEX IF NOT EXISTS idx_ends_match ON ends(match_id, end_no);
 CREATE INDEX IF NOT EXISTS idx_stones_end ON stones(end_id, id);
 CREATE INDEX IF NOT EXISTS idx_comparisons_end ON comparisons(end_id, id);
+CREATE INDEX IF NOT EXISTS idx_throws_end ON throw_confirmations(end_id, throw_no);
 """
+
+# Columns added after the first release, applied to pre-existing databases.
+MIGRATIONS = (
+    "ALTER TABLE matches ADD COLUMN time_limit_seconds INTEGER",
+)
 
 
 class Conflict(Exception):
@@ -62,8 +83,19 @@ def initialise(db_path: str) -> None:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(SCHEMA)
+        _migrate(conn)
     finally:
         conn.close()
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Apply additive column migrations to databases from older releases."""
+    for statement in MIGRATIONS:
+        column = statement.split("ADD COLUMN", 1)[1].split()[0]
+        table = statement.split("ALTER TABLE", 1)[1].split("ADD COLUMN")[0].strip()
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in columns:
+            conn.execute(statement)
 
 
 def _connect(db_path: str) -> sqlite3.Connection:

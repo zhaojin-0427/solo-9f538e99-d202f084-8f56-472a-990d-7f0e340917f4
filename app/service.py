@@ -23,6 +23,22 @@ Model
   possible one.  Otherwise the whole change is rejected and the stored
   measurements, scores and totals stay untouched.
 
+Thinking-time clock (timed matches only)
+----------------------------------------
+* A match created with ``time_limit_seconds`` gives each team that much
+  thinking time for the whole match; leftovers carry over to the next end.
+* The referee starts the clock of every end.  The non-hammer team throws (and
+  runs its clock) first; teams alternate per throw, 16 throws per end.  The
+  first end's start locks the first hammer.
+* Throw confirmations are sequential by throw number.  Skips are rejected;
+  re-confirming an already stored throw is idempotent (no extra deduction, no
+  team switch).  The 16th confirmation stops the clock for the end.
+* A timed end must have all 16 throws confirmed before the next end opens.
+* Time is computed from absolute server timestamps, so downtime while a clock
+  runs is charged as usual.  When a team's remaining time reaches zero the
+  query reports the timed-out side and further confirmations and opening the
+  next end are rejected.
+
 Writers use ``BEGIN IMMEDIATE`` so a whole read-validate-write cycle is
 serialised; an "open next end" racing a "correct measurement" therefore always
 observes one of the two possible orderings.
@@ -33,12 +49,18 @@ The API layer maps :class:`Conflict` to HTTP 409 and :class:`NotFound` to 404.
 from __future__ import annotations
 
 import sqlite3
+import time
 from dataclasses import dataclass, field
 
-from . import scoring
+from . import clock, scoring
 from .db import Conflict, read_tx, write_tx
 
 MAX_STONES_PER_COLOUR = 8
+
+
+def _now() -> float:
+    """Server time in seconds since the epoch (the single time authority)."""
+    return time.time()
 
 
 class NotFound(Exception):
@@ -108,11 +130,14 @@ class MatchView:
     total_yellow: int = 0
     scored_ends: int = 0
     next_hammer: str | None = None
+    time_limit_seconds: int | None = None
 
     def to_dict(self) -> dict:
         return {
             "id": self.id,
             "first_hammer": self.first_hammer,
+            "time_limit_seconds": self.time_limit_seconds,
+            "timed": self.time_limit_seconds is not None,
             "ends": [e.to_dict() for e in self.ends],
             "total": {"red": self.total_red, "yellow": self.total_yellow},
             "scored_ends": self.scored_ends,
@@ -182,12 +207,17 @@ def _load_end(conn: sqlite3.Connection, row: sqlite3.Row) -> EndView:
 
 def _load_match(conn: sqlite3.Connection, match_id: int) -> MatchView:
     match = conn.execute(
-        "SELECT id, first_hammer FROM matches WHERE id = ?", (match_id,)
+        "SELECT id, first_hammer, time_limit_seconds FROM matches WHERE id = ?",
+        (match_id,),
     ).fetchone()
     if match is None:
         raise NotFound(f"match {match_id} not found")
 
-    view = MatchView(id=match["id"], first_hammer=match["first_hammer"])
+    view = MatchView(
+        id=match["id"],
+        first_hammer=match["first_hammer"],
+        time_limit_seconds=match["time_limit_seconds"],
+    )
     for row in conn.execute(
         "SELECT id, match_id, end_no, hammer FROM ends WHERE match_id = ? ORDER BY end_no",
         (match_id,),
@@ -284,6 +314,51 @@ def _enforce_opened_hammer(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# Thinking-time clock
+# ---------------------------------------------------------------------------
+
+
+def _clock_events(conn: sqlite3.Connection, match_id: int) -> list[clock.EndEvents]:
+    """Stored clock events of every end, ordered by end number."""
+    rows = conn.execute(
+        "SELECT e.id AS end_id, e.end_no, e.hammer, c.started_at "
+        "FROM ends e LEFT JOIN end_clocks c ON c.end_id = e.id "
+        "WHERE e.match_id = ? ORDER BY e.end_no",
+        (match_id,),
+    ).fetchall()
+    events: list[clock.EndEvents] = []
+    for row in rows:
+        confirmations = [
+            (r["throw_no"], r["team"], r["confirmed_at"])
+            for r in conn.execute(
+                "SELECT throw_no, team, confirmed_at FROM throw_confirmations "
+                "WHERE end_id = ? ORDER BY throw_no",
+                (row["end_id"],),
+            )
+        ]
+        events.append(
+            clock.EndEvents(
+                end_no=row["end_no"],
+                hammer=row["hammer"],
+                started_at=row["started_at"],
+                confirmations=confirmations,
+            )
+        )
+    return events
+
+
+def _clock_status(
+    conn: sqlite3.Connection, match: MatchView, now: float
+) -> clock.ClockStatus:
+    return clock.status(match.time_limit_seconds, _clock_events(conn, match.id), now)
+
+
+def _require_not_timed_out(status: clock.ClockStatus) -> None:
+    if status.timed_out is not None:
+        raise Conflict(f"team {status.timed_out} has run out of thinking time")
+
+
 def _validate_pair(
     ids: list[int], index: dict[int, int], edges, a: int, b: int
 ) -> None:
@@ -300,12 +375,18 @@ def _validate_pair(
 # ---------------------------------------------------------------------------
 
 
-def create_match(db_path: str, first_hammer: str) -> MatchView:
+def create_match(
+    db_path: str, first_hammer: str, time_limit_seconds: int | None = None
+) -> MatchView:
     if first_hammer not in (scoring.RED, scoring.YELLOW):
         raise InvalidRequest("first_hammer must be 'red' or 'yellow'")
+    if time_limit_seconds is not None:
+        if not isinstance(time_limit_seconds, int) or time_limit_seconds <= 0:
+            raise InvalidRequest("time_limit_seconds must be a positive integer")
     with write_tx(db_path) as conn:
         match_id = conn.execute(
-            "INSERT INTO matches (first_hammer) VALUES (?)", (first_hammer,)
+            "INSERT INTO matches (first_hammer, time_limit_seconds) VALUES (?, ?)",
+            (first_hammer, time_limit_seconds),
         ).lastrowid
         conn.execute(
             "INSERT INTO ends (match_id, end_no, hammer) VALUES (?, 1, ?)",
@@ -349,6 +430,13 @@ def set_first_hammer(db_path: str, match_id: int, first_hammer: str) -> MatchVie
         if stones:
             raise Conflict(
                 "the first hammer can only change before stones are registered"
+            )
+        started = conn.execute(
+            "SELECT 1 FROM end_clocks WHERE end_id = ?", (ends[0]["id"],)
+        ).fetchone()
+        if started is not None:
+            raise Conflict(
+                "the first hammer is locked once the first end's clock has started"
             )
         conn.execute(
             "UPDATE matches SET first_hammer = ? WHERE id = ?",
@@ -508,9 +596,13 @@ def replace_measurements(
 
 
 def open_next_end(db_path: str, match_id: int, end_no: int) -> EndView:
-    """Open end ``end_no + 1`` once end ``end_no`` implies one hammer."""
+    """Open end ``end_no + 1`` once end ``end_no`` implies one hammer.
+
+    In a timed match the end must additionally have all 16 throws confirmed
+    and neither team may have run out of thinking time.
+    """
     with write_tx(db_path) as conn:
-        _load_match(conn, match_id)
+        match = _load_match(conn, match_id)
         row = _end_row(conn, match_id, end_no)
 
         following = conn.execute(
@@ -521,6 +613,21 @@ def open_next_end(db_path: str, match_id: int, end_no: int) -> EndView:
         if following is not None:
             raise Conflict(f"end {end_no + 1} is already open")
         _require_last_end(conn, match_id, end_no)
+
+        if match.time_limit_seconds is not None:
+            status = _clock_status(conn, match, _now())
+            _require_not_timed_out(status)
+            confirmed = conn.execute(
+                "SELECT COUNT(*) AS n FROM throw_confirmations "
+                "WHERE end_id = ?",
+                (row["id"],),
+            ).fetchone()["n"]
+            if confirmed < clock.THROWS_PER_END:
+                raise Conflict(
+                    f"timed match: end {end_no} has {confirmed} of "
+                    f"{clock.THROWS_PER_END} confirmed throws; cannot open "
+                    "the next end yet"
+                )
 
         end = _load_end(conn, row)
         if len(end.next_hammers) != 1:
@@ -539,3 +646,94 @@ def open_next_end(db_path: str, match_id: int, end_no: int) -> EndView:
                 "SELECT id, match_id, end_no, hammer FROM ends WHERE id = ?", (new_id,)
             ).fetchone(),
         )
+
+
+# ---------------------------------------------------------------------------
+# Thinking-time clock operations
+# ---------------------------------------------------------------------------
+
+
+def get_clock(db_path: str, match_id: int) -> clock.ClockStatus:
+    """Current clock snapshot: throwing team, throw number, remaining times."""
+    with read_tx(db_path) as conn:
+        match = _load_match(conn, match_id)
+        return _clock_status(conn, match, _now())
+
+
+def start_clock(db_path: str, match_id: int, end_no: int) -> clock.ClockStatus:
+    """Start the thinking-time clock for an end (referee opens the end).
+
+    The non-hammer team's clock runs first.  Starting the first end locks the
+    first hammer.  Starting an end whose clock already started is a conflict.
+    """
+    with write_tx(db_path) as conn:
+        match = _load_match(conn, match_id)
+        if match.time_limit_seconds is None:
+            raise Conflict("match is not timed; no clock to start")
+        row = _end_row(conn, match_id, end_no)
+        _require_last_end(conn, match_id, end_no)
+        now = _now()
+        status = _clock_status(conn, match, now)
+        _require_not_timed_out(status)
+        existing = conn.execute(
+            "SELECT 1 FROM end_clocks WHERE end_id = ?", (row["id"],)
+        ).fetchone()
+        if existing is not None:
+            raise Conflict(f"clock for end {end_no} has already been started")
+        conn.execute(
+            "INSERT INTO end_clocks (end_id, started_at) VALUES (?, ?)",
+            (row["id"], now),
+        )
+        return _clock_status(conn, match, now)
+
+
+def confirm_throw(
+    db_path: str, match_id: int, end_no: int, throw_no: int
+) -> tuple[clock.ClockStatus, bool]:
+    """Confirm that throw ``throw_no`` of end ``end_no`` has been delivered.
+
+    Returns ``(status, created)``.  Confirmations must arrive in order: a
+    skipped number is a conflict.  Re-confirming an already stored throw is
+    idempotent — it changes nothing (no extra time charged, no team switch)
+    and returns ``created=False``.  A confirmation arriving after the throwing
+    team's time has run out is rejected.  The 16th confirmation stops the
+    clock for the end.
+    """
+    if not 1 <= throw_no <= clock.THROWS_PER_END:
+        raise InvalidRequest(f"throw_no must be in 1..{clock.THROWS_PER_END}")
+    with write_tx(db_path) as conn:
+        match = _load_match(conn, match_id)
+        if match.time_limit_seconds is None:
+            raise Conflict("match is not timed; throws are not clocked")
+        row = _end_row(conn, match_id, end_no)
+        started = conn.execute(
+            "SELECT started_at FROM end_clocks WHERE end_id = ?", (row["id"],)
+        ).fetchone()
+        if started is None:
+            raise Conflict(f"clock for end {end_no} has not been started")
+
+        existing = conn.execute(
+            "SELECT 1 FROM throw_confirmations WHERE end_id = ? AND throw_no = ?",
+            (row["id"], throw_no),
+        ).fetchone()
+        now = _now()
+        if existing is not None:
+            # Idempotent resend: no extra deduction, no team switch.
+            return _clock_status(conn, match, now), False
+
+        _require_last_end(conn, match_id, end_no)
+        status = _clock_status(conn, match, now)
+        _require_not_timed_out(status)
+        expected = status.confirmed_throws + 1
+        if throw_no != expected:
+            raise Conflict(
+                f"throw {throw_no} cannot be confirmed now; throw {expected} "
+                "is next (confirmations must be sequential)"
+            )
+        team = clock.throw_team(row["hammer"], throw_no)
+        conn.execute(
+            "INSERT INTO throw_confirmations (end_id, throw_no, team, confirmed_at) "
+            "VALUES (?, ?, ?, ?)",
+            (row["id"], throw_no, team, now),
+        )
+        return _clock_status(conn, match, now), True

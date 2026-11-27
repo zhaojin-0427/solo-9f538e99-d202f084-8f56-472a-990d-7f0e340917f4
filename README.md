@@ -58,6 +58,23 @@ python -m pytest -q
   replacement that cycles is rejected.  If end `n+1` has already been opened,
   the corrected set must still uniquely imply its hammer; otherwise the whole
   correction is refused and stored measurements, scores and totals are unchanged.
+- **Thinking-time clock (optional).** Create the match with
+  `time_limit_seconds` to give each team that total thinking budget for the
+  whole match.  The referee starts the clock of every end
+  (`POST .../ends/{n}/clock/start`); the **non-hammer team runs first**, teams
+  alternate per throw, 16 throws per end.  Starting end 1 locks the first
+  hammer.  Confirm each delivered throw by end and throw number
+  (`POST .../ends/{n}/throws/{k}/confirm`); every valid confirmation switches
+  the running clock to the other team.  Numbers must be sequential — skips are
+  rejected with `409`; re-confirming an already stored throw is idempotent
+  (`200`, no extra deduction, no team switch).  The 16th confirmation stops
+  the clock and the next end continues with the leftover times.  A timed end
+  needs all 16 confirmed throws before `open-next` is allowed.  All timing
+  uses absolute server time, so downtime while a clock runs is charged as
+  usual.  `GET /matches/{id}/clock` reports the current throwing team, next
+  throw number and both remaining times; once a team's remaining time reaches
+  zero the response names the timed-out side and further confirmations and
+  `open-next` are rejected with `409`.
 - **Concurrency.** Every mutation runs inside `BEGIN IMMEDIATE`, so an "open
   next end" racing a "correct measurement" resolves to exactly one of the two
   serial orders; the committed state always matches one of them.
@@ -66,7 +83,7 @@ python -m pytest -q
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| POST | `/matches` | Create match with `first_hammer` |
+| POST | `/matches` | Create match with `first_hammer` (optional `time_limit_seconds`) |
 | GET | `/matches` | List matches |
 | GET | `/matches/{id}` | Match with totals and all ends |
 | PUT | `/matches/{id}/first-hammer` | Set first hammer before play |
@@ -77,6 +94,9 @@ python -m pytest -q
 | DELETE | `/matches/{id}/ends/{n}/comparisons/{id}` | Remove one measurement |
 | PUT | `/matches/{id}/ends/{n}/comparisons` | Replace all measurements (correction) |
 | POST | `/matches/{id}/ends/{n}/open-next` | Open end `n+1` |
+| POST | `/matches/{id}/ends/{n}/clock/start` | Start the end's thinking-time clock |
+| POST | `/matches/{id}/ends/{n}/throws/{k}/confirm` | Confirm throw `k` (idempotent resend) |
+| GET | `/matches/{id}/clock` | Current team, throw number, remaining times |
 
 Each end response includes `possible_scores`, `scored`, `score`,
 `next_hammers` and `next_end_opened`.
@@ -85,9 +105,10 @@ Each end response includes `possible_scores`, `scored`, `score`,
 
 ```
 app/scoring.py   pure score enumeration (validated against brute force)
-app/service.py   rules, corrections, opening, match loading
+app/clock.py     pure thinking-time accounting (throw order, remaining time)
+app/service.py   rules, corrections, opening, clock lifecycle, match loading
 app/db.py        SQLite schema + serialised transactions
 app/main.py      FastAPI routes
 app/asgi.py      uvicorn entry point
-tests/           API, scoring-vs-brute-force, concurrency tests
+tests/           API, scoring-vs-brute-force, clock and concurrency tests
 ```
