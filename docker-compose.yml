@@ -1,0 +1,14 @@
+services:
+  api:
+    build: .
+    image: curling-referee:latest
+    ports:
+      - "8000:8000"
+    environment:
+      CURLING_DB: /data/curling.db
+    volumes:
+      - curling-data:/data
+    restart: unless-stopped
+
+volumes:
+  curling-data:
